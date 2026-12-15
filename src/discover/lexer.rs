@@ -15,6 +15,17 @@ pub struct ParsedToken {
 }
 
 pub fn tokenize(input: &str) -> Vec<ParsedToken> {
+    lex(input).0
+}
+
+// CR has separate handling to preserve existing CRLF and quoted-CR behavior.
+pub(super) fn non_shell_whitespace(c: char) -> bool {
+    c.is_whitespace() && !matches!(c, ' ' | '\t' | '\n' | '\r')
+}
+
+/// Keep review decisions separate from token kinds so quoted arguments stay intact.
+fn lex(input: &str) -> (Vec<ParsedToken>, bool) {
+    let mut requires_review = false;
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut current_start: usize = 0;
@@ -22,11 +33,15 @@ pub fn tokenize(input: &str) -> Vec<ParsedToken> {
     let mut chars = input.chars().peekable();
     let mut quote: Option<char> = None;
     let mut escaped = false;
+    let mut word_start = true;
 
     while let Some(c) = chars.next() {
         let char_len = c.len_utf8();
+        requires_review |= non_shell_whitespace(c);
 
         if escaped {
+            // Line continuations can join words or form a substitution across lines.
+            requires_review |= c == '\n' || (c == '\r' && quote.is_none());
             current.push('\\');
             current.push(c);
             byte_pos += char_len;
@@ -34,12 +49,19 @@ pub fn tokenize(input: &str) -> Vec<ParsedToken> {
             continue;
         }
         if c == '\\' && quote != Some('\'') {
+            word_start = false;
             escaped = true;
             if current.is_empty() {
                 current_start = byte_pos;
             }
             byte_pos += char_len;
             continue;
+        }
+
+        // Substitution is active inside double quotes, but single quotes and
+        // escaped markers are literal. We don't parse nested commands.
+        if quote != Some('\'') && (c == '`' || (c == '$' && chars.peek() == Some(&'('))) {
+            requires_review = true;
         }
 
         if let Some(q) = quote {
@@ -51,6 +73,7 @@ pub fn tokenize(input: &str) -> Vec<ParsedToken> {
             continue;
         }
         if c == '\'' || c == '"' {
+            word_start = false;
             quote = Some(c);
             if current.is_empty() {
                 current_start = byte_pos;
@@ -59,6 +82,22 @@ pub fn tokenize(input: &str) -> Vec<ParsedToken> {
             byte_pos += char_len;
             continue;
         }
+
+        // A lexer token boundary (e.g. after $name or *) need not start a word.
+        // Leave the LF for normal operator handling, even after a backslash.
+        if c == '#' && word_start {
+            requires_review = true;
+            byte_pos += char_len;
+            while let Some(ch) = chars.next_if(|&ch| ch != '\n') {
+                byte_pos += ch.len_utf8();
+            }
+            continue;
+        }
+        word_start = matches!(
+            c,
+            ' ' | '\t' | '\n' | ';' | '|' | '&' | '<' | '>' | '(' | ')'
+        );
+        requires_review |= matches!(c, '(' | ')');
 
         match c {
             '$' => {
@@ -123,11 +162,11 @@ pub fn tokenize(input: &str) -> Vec<ParsedToken> {
                 }
                 current_start = byte_pos;
             }
-            ';' => {
+            ';' | '\n' => {
                 flush_arg(&mut tokens, &mut current, current_start);
                 tokens.push(ParsedToken {
                     kind: TokenKind::Operator,
-                    value: ";".into(),
+                    value: c.to_string(),
                     offset: byte_pos,
                 });
                 byte_pos += char_len;
@@ -160,6 +199,7 @@ pub fn tokenize(input: &str) -> Vec<ParsedToken> {
                         offset: start,
                     });
                 } else {
+                    requires_review = true;
                     tokens.push(ParsedToken {
                         kind: TokenKind::Shellism,
                         value: "&".into(),
@@ -226,12 +266,13 @@ pub fn tokenize(input: &str) -> Vec<ParsedToken> {
                 });
                 current_start = byte_pos;
             }
-            c if c.is_whitespace() => {
+            ' ' | '\t' => {
                 flush_arg(&mut tokens, &mut current, current_start);
                 byte_pos += c.len_utf8();
                 current_start = byte_pos;
             }
             _ => {
+                requires_review |= c == '\r';
                 if current.is_empty() {
                     current_start = byte_pos;
                 }
@@ -245,7 +286,7 @@ pub fn tokenize(input: &str) -> Vec<ParsedToken> {
         current.push('\\');
     }
     flush_arg(&mut tokens, &mut current, current_start);
-    tokens
+    (tokens, requires_review || escaped || quote.is_some())
 }
 
 fn flush_arg(tokens: &mut Vec<ParsedToken>, current: &mut String, offset: usize) {
@@ -258,7 +299,7 @@ fn flush_arg(tokens: &mut Vec<ParsedToken>, current: &mut String, offset: usize)
     }
 }
 
-/// Split a shell command on operators (`&&`, `||`, `;`) and optionally pipes (`|`),
+/// Split a shell command on unquoted LF, operators (`&&`, `||`, `;`) and optionally pipes (`|`),
 /// respecting quoted strings via the lexer.
 ///
 /// When `stop_at_pipe` is true, returns only segments before the first `|`
@@ -266,30 +307,28 @@ fn flush_arg(tokens: &mut Vec<ParsedToken>, current: &mut String, offset: usize)
 /// When false, splits through pipes too (used by permission checking —
 /// every segment must be validated).
 pub fn split_on_operators(cmd: &str, stop_at_pipe: bool) -> Vec<&str> {
-    let trimmed = cmd.trim();
-    if trimmed.is_empty() {
-        return vec![];
-    }
+    split_tokens(cmd, &tokenize(cmd), stop_at_pipe)
+}
 
-    let tokens = tokenize(trimmed);
+/// Return all segments and whether the command needs review. Keep the
+/// segments even when unsure so explicit deny rules still take precedence.
+pub fn permission_segments(cmd: &str) -> (Vec<&str>, bool) {
+    let (tokens, requires_review) = lex(cmd);
+    (split_tokens(cmd, &tokens, false), requires_review)
+}
+
+fn split_tokens<'a>(cmd: &'a str, tokens: &[ParsedToken], stop_at_pipe: bool) -> Vec<&'a str> {
     let mut results = Vec::new();
     let mut seg_start: usize = 0;
 
-    for tok in &tokens {
+    for tok in tokens {
         match tok.kind {
-            TokenKind::Operator => {
-                let segment = trimmed[seg_start..tok.offset].trim();
+            TokenKind::Operator | TokenKind::Pipe => {
+                let segment = cmd[seg_start..tok.offset].trim_matches([' ', '\t']);
                 if !segment.is_empty() {
                     results.push(segment);
                 }
-                seg_start = tok.offset + tok.value.len();
-            }
-            TokenKind::Pipe => {
-                let segment = trimmed[seg_start..tok.offset].trim();
-                if !segment.is_empty() {
-                    results.push(segment);
-                }
-                if stop_at_pipe {
+                if stop_at_pipe && tok.kind == TokenKind::Pipe {
                     return results;
                 }
                 seg_start = tok.offset + tok.value.len();
@@ -298,7 +337,7 @@ pub fn split_on_operators(cmd: &str, stop_at_pipe: bool) -> Vec<&str> {
         }
     }
 
-    let tail = trimmed[seg_start..].trim();
+    let tail = cmd[seg_start..].trim_matches([' ', '\t']);
     if !tail.is_empty() {
         results.push(tail);
     }
@@ -359,6 +398,32 @@ pub fn shell_split(input: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn carriage_return_is_argument_data() {
+        let cmd = "git status\rgit diff\r\ngit log";
+        let tokens = tokenize(cmd);
+        assert_eq!(tokens[1].value, "status\rgit");
+        assert_eq!(tokens[2].value, "diff\r");
+        assert_eq!(tokens[3].value, "\n");
+        assert_eq!(
+            split_on_operators(cmd, false),
+            ["git status\rgit diff\r", "git log"]
+        );
+    }
+
+    #[test]
+    fn test_comment_only_at_unquoted_word_start() {
+        for arg in [r##""#""##, "'#'", r"\#", "a#", "$name#", "*#", "''#"] {
+            let cmd = format!("echo {arg} && git log");
+            assert_eq!(split_on_operators(&cmd, false).last(), Some(&"git log"));
+        }
+        let cmd = "echo ok # café \" ; | \\\ngit log";
+        assert_eq!(
+            permission_segments(cmd),
+            (vec!["echo ok # café \" ; | \\", "git log"], true)
+        );
+    }
 
     #[test]
     fn test_simple_command() {

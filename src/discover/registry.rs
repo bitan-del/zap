@@ -3,7 +3,7 @@
 use lazy_static::lazy_static;
 use regex::{Regex, RegexSet};
 
-use super::lexer::{split_on_operators, tokenize, TokenKind};
+use super::lexer::{non_shell_whitespace, split_on_operators, tokenize, TokenKind};
 use super::rules::{IGNORED_EXACT, IGNORED_PREFIXES, RULES};
 
 /// Result of classifying a command.
@@ -289,11 +289,11 @@ fn parse_golangci_run_parts(cmd: &str) -> Option<GolangciRunParts<'_>> {
         if !token.starts_with('-') {
             if token == "run" {
                 let global_segment = if i > 1 {
-                    cmd[tokens[1].1..tokens[i].1].trim()
+                    cmd[tokens[1].1..tokens[i].1].trim_matches([' ', '\t'])
                 } else {
                     ""
                 };
-                let run_segment = cmd[tokens[i].1..].trim();
+                let run_segment = cmd[tokens[i].1..].trim_matches([' ', '\t']);
                 return Some(GolangciRunParts {
                     global_segment,
                     run_segment,
@@ -343,7 +343,7 @@ fn split_token_spans(cmd: &str) -> Vec<(&str, usize, usize)> {
     let mut start = None;
 
     for (idx, ch) in cmd.char_indices() {
-        if ch.is_whitespace() {
+        if matches!(ch, ' ' | '\t') {
             if let Some(token_start) = start.take() {
                 tokens.push((&cmd[token_start..idx], token_start, idx));
             }
@@ -394,13 +394,13 @@ pub fn cmd_has_rtk_disabled_prefix(cmd: &str) -> bool {
 
 /// Strip RTK_DISABLED=X and other env prefixes, returns `(env_prefix, actual_command)`.
 pub fn strip_disabled_prefix(cmd: &str) -> (&str, &str) {
-    let trimmed = cmd.trim();
+    let trimmed = cmd.trim_matches([' ', '\t']);
     let stripped = ENV_PREFIX.replace(trimmed, "");
     // stripped is a Cow<str> that borrows from trimmed when no replacement happens.
     // We need to return a &str into the original, so compute the offset.
     let prefix_len = trimmed.len() - stripped.len();
     let prefix_part = &trimmed[..prefix_len];
-    let rest = trimmed[prefix_len..].trim();
+    let rest = trimmed[prefix_len..].trim_matches([' ', '\t']);
     (prefix_part, rest)
 }
 
@@ -435,7 +435,7 @@ fn strip_trailing_redirects(cmd: &str) -> (&str, &str) {
     }
 
     let cut = tokens[redir_boundary].offset;
-    let cmd_part = cmd[..cut].trim_end();
+    let cmd_part = cmd[..cut].trim_end_matches([' ', '\t']);
     let redir_part = &cmd[cmd_part.len()..];
     (cmd_part, redir_part)
 }
@@ -464,7 +464,7 @@ pub fn rewrite_command(
     excluded: &[String],
     transparent_prefixes: &[String],
 ) -> Option<String> {
-    let trimmed = cmd.trim();
+    let trimmed = cmd.trim_matches([' ', '\t']);
     if trimmed.is_empty() {
         return None;
     }
@@ -483,121 +483,87 @@ pub fn rewrite_command(
         || trimmed.contains("||")
         || trimmed.contains(';')
         || trimmed.contains('|')
+        || trimmed.contains('\n')
         || trimmed.contains(" & ");
     if !has_compound && (trimmed.starts_with("zap ") || trimmed == "zap") {
-        return Some(trimmed.to_string());
+        return Some(cmd.to_string());
     }
 
-    rewrite_compound(trimmed, &compiled, &normalized_prefixes)
+    rewrite_compound(cmd, &compiled, &normalized_prefixes)
 }
 
-/// Rewrite a compound command (with `&&`, `||`, `;`, `|`) by rewriting each segment.
+/// Rewrite only the first command of each pipeline. Copy everything outside
+/// the replaced spans verbatim, including escaped spaces before newlines.
 fn rewrite_compound(
     cmd: &str,
     excluded: &[ExcludePattern],
     transparent_prefixes: &[String],
 ) -> Option<String> {
-    let tokens = tokenize(cmd);
     let mut result = String::with_capacity(cmd.len() + 32);
-    let mut any_changed = false;
-    let mut seg_start: usize = 0;
+    let mut copied_until = 0;
+    let mut seg_start = 0;
+    let mut in_pipeline = false;
 
-    for tok in &tokens {
-        if tok.offset < seg_start {
+    let tokens = tokenize(cmd);
+    let mut first_token = 0;
+    let boundaries = tokens.iter().enumerate().filter_map(|(i, tok)| {
+        match tok.kind {
+            TokenKind::Operator | TokenKind::Pipe => {}
+            TokenKind::Shellism if tok.value == "&" => {}
+            _ => return None,
+        }
+        Some((i, tok.offset, tok.value.len(), tok.kind == TokenKind::Pipe))
+    });
+
+    let last = (tokens.len(), cmd.len(), 0, false);
+    for (i, end, len, is_pipe) in boundaries.chain(std::iter::once(last)) {
+        let words = &tokens[first_token..i];
+        first_token = i + 1;
+        let body = cmd[seg_start..end].trim_start_matches([' ', '\t']);
+        let newline = &cmd[end..end + len] == "\n";
+        // The lexer skips comment text, so a comment-only line has no words.
+        seg_start = end + len;
+        if in_pipeline && newline && words.is_empty() {
             continue;
         }
-        match tok.kind {
-            TokenKind::Operator => {
-                let seg = cmd[seg_start..tok.offset].trim();
-                let rewritten = rewrite_segment(seg, excluded, transparent_prefixes)
-                    .unwrap_or_else(|| seg.to_string());
-                if rewritten != seg {
-                    any_changed = true;
-                }
-                result.push_str(&rewritten);
-                if tok.value == ";" {
-                    result.push(';');
-                    let after = tok.offset + tok.value.len();
-                    if after < cmd.len() {
-                        result.push(' ');
-                    }
-                } else {
-                    result.push(' ');
-                    result.push_str(&tok.value);
-                    result.push(' ');
-                }
-                seg_start = tok.offset + tok.value.len();
-                while seg_start < cmd.len() && cmd.as_bytes().get(seg_start) == Some(&b' ') {
-                    seg_start += 1;
-                }
-            }
-            TokenKind::Pipe => {
-                let seg = cmd[seg_start..tok.offset].trim();
-                let is_pipe_incompatible = seg.starts_with("find ")
-                    || seg == "find"
-                    || seg.starts_with("fd ")
-                    || seg == "fd";
-                let rewritten = if is_pipe_incompatible {
-                    seg.to_string()
-                } else {
-                    rewrite_segment(seg, excluded, transparent_prefixes)
-                        .unwrap_or_else(|| seg.to_string())
-                };
-                if rewritten != seg {
-                    any_changed = true;
-                }
-                result.push_str(&rewritten);
+        let pipeline_tail = in_pipeline;
+        in_pipeline = is_pipe;
+        if pipeline_tail {
+            continue;
+        }
 
-                let pipe_group_end = tokens.iter().find(|t| {
-                    t.offset > tok.offset
-                        && (t.kind == TokenKind::Operator
-                            || (t.kind == TokenKind::Shellism && t.value == "&"))
-                });
-
-                match pipe_group_end {
-                    Some(next_op) => {
-                        result.push(' ');
-                        result.push_str(cmd[tok.offset..next_op.offset].trim());
-                        seg_start = next_op.offset;
-                    }
-                    None => {
-                        result.push(' ');
-                        result.push_str(cmd[tok.offset..].trim_start());
-                        return if any_changed { Some(result) } else { None };
-                    }
-                }
-            }
-            TokenKind::Shellism if tok.value == "&" => {
-                let seg = cmd[seg_start..tok.offset].trim();
-                let rewritten = rewrite_segment(seg, excluded, transparent_prefixes)
-                    .unwrap_or_else(|| seg.to_string());
-                if rewritten != seg {
-                    any_changed = true;
-                }
-                result.push_str(&rewritten);
-                result.push_str(" & ");
-                seg_start = tok.offset + tok.value.len();
-                while seg_start < cmd.len() && cmd.as_bytes().get(seg_start) == Some(&b' ') {
-                    seg_start += 1;
-                }
-            }
-            _ => {}
+        // Trim only for matching. The original surrounding bytes stay in cmd.
+        let seg = body.trim_end_matches([' ', '\t']);
+        // Regex whitespace can split a single shell word, even mid-argument.
+        if seg.is_empty()
+            || seg.chars().any(non_shell_whitespace)
+            || words
+                .iter()
+                .any(|tok| tok.kind == TokenKind::Arg && tok.value.starts_with(char::is_whitespace))
+        {
+            continue;
+        }
+        if is_pipe
+            && (seg.starts_with("find ") || seg == "find" || seg.starts_with("fd ") || seg == "fd")
+        {
+            continue;
+        }
+        let Some(rewritten) = rewrite_segment(seg, excluded, transparent_prefixes) else {
+            continue;
+        };
+        if rewritten != seg {
+            let start = end - body.len();
+            result.push_str(&cmd[copied_until..start]);
+            result.push_str(&rewritten);
+            copied_until = start + seg.len();
         }
     }
 
-    let seg = cmd[seg_start..].trim();
-    let rewritten =
-        rewrite_segment(seg, excluded, transparent_prefixes).unwrap_or_else(|| seg.to_string());
-    if rewritten != seg {
-        any_changed = true;
+    if copied_until == 0 {
+        return None;
     }
-    result.push_str(&rewritten);
-
-    if any_changed {
-        Some(result)
-    } else {
-        None
-    }
+    result.push_str(&cmd[copied_until..]);
+    Some(result)
 }
 
 fn rewrite_line_range(cmd: &str) -> Option<String> {
@@ -703,8 +669,9 @@ fn rewrite_segment_inner(
     transparent_prefixes: &[String],
     depth: usize,
 ) -> Option<String> {
-    let trimmed = seg.trim();
-    if trimmed.is_empty() {
+    let trimmed = seg.trim_matches([' ', '\t']);
+    let command = trimmed.split([' ', '\t']).next()?;
+    if command.is_empty() || command.contains(char::is_whitespace) {
         return None;
     }
 
@@ -767,7 +734,7 @@ fn rewrite_segment_inner(
     // semantics than rtk read or no equivalent at all. Only `-n` (line numbers)
     // maps correctly to `rtk read -n`. Skip rewrite for any other flag.
     if let Some(cmd_args) = cmd_part.strip_prefix("cat ") {
-        let args = cmd_args.trim_start();
+        let args = cmd_args.trim_start_matches([' ', '\t']);
         if args.starts_with('-') && !args.starts_with("-n ") && !args.starts_with("-n\t") {
             return None;
         }
@@ -777,7 +744,7 @@ fn rewrite_segment_inner(
     let rtk_equivalent = match classify_command(cmd_part) {
         Classification::Supported { rtk_equivalent, .. } => {
             let stripped = ENV_PREFIX.replace(cmd_part, "");
-            let cmd_clean = stripped.trim();
+            let cmd_clean = stripped.trim_matches([' ', '\t']);
             if is_excluded(cmd_clean, excluded) {
                 return None;
             }
@@ -837,7 +804,7 @@ fn strip_word_prefix<'a>(cmd: &'a str, prefix: &str) -> Option<&'a str> {
         && cmd.starts_with(prefix)
         && cmd.as_bytes()[prefix.len()] == b' '
     {
-        Some(cmd[prefix.len() + 1..].trim_start())
+        Some(cmd[prefix.len() + 1..].trim_start_matches([' ', '\t']))
     } else {
         None
     }
@@ -3574,6 +3541,83 @@ mod tests {
                 status: RtkStatus::Existing,
             }
         );
+    }
+
+    #[test]
+    fn test_rewrite_line_separators() {
+        assert_eq!(
+            rewrite_command_no_prefixes("git status\r\ngit diff", &[]),
+            Some("zap git status\r\nzap git diff".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("git status\rgit diff", &[]),
+            Some("zap git status\rgit diff".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_preserves_em_space_before_subcommand() {
+        // The shell sees a different argument from the denied "git status".
+        let cmd = "echo ok\ngit \u{2003}status";
+        assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None);
+        assert_eq!(
+            rewrite_command_no_prefixes("git diff\ngit \u{2003}status", &[]),
+            Some("zap git diff\ngit \u{2003}status".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_skips_embedded_unicode_whitespace() {
+        let cmd = "echo ok\nhead -1\u{2003}file";
+        assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None);
+        assert_eq!(
+            rewrite_command_no_prefixes("git diff\nhead -1\u{2003}file", &[]),
+            Some("zap git diff\nhead -1\u{2003}file".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_pipeline_comment_with_apostrophe() {
+        assert_eq!(
+            rewrite_command_no_prefixes("git status | # don't\ngit diff\ngit log", &[]),
+            Some("zap git status | # don't\ngit diff\nzap git log".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_skips_pipeline_target_after_comments() {
+        assert_eq!(
+            rewrite_command_no_prefixes("git status | # comment\ngit diff", &[]),
+            Some("zap git status | # comment\ngit diff".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes(
+                "git status |\n # a ; git log\n\t# b\ngit diff\ngit add .",
+                &[]
+            ),
+            Some("zap git status |\n # a ; git log\n\t# b\ngit diff\nzap git add .".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_skips_multiline_pipeline_targets() {
+        assert_eq!(
+            rewrite_command_no_prefixes("git status |\n git diff |\n \t\n git log\ngit add .", &[]),
+            Some("zap git status |\n git diff |\n \t\n git log\nzap git add .".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_preserves_whitespace_around_newlines() {
+        // Dropping the escaped space would turn the LF into a line continuation.
+        for cmd in [
+            "\n  git status path\\ \n\tgit diff\\ \n",
+            "echo keep\\ \n  git status\n\n git diff\\ \t",
+            "git status | cat path\\ \n\tgit diff",
+        ] {
+            let rewritten = rewrite_command_no_prefixes(cmd, &[]).unwrap();
+            assert_eq!(rewritten, cmd.replace("git ", "zap git "));
+        }
     }
 
     #[test]

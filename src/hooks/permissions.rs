@@ -1,6 +1,6 @@
 use super::constants::{CLAUDE_DIR, SETTINGS_JSON, SETTINGS_LOCAL_JSON};
 use crate::core::stream::exec_capture;
-use crate::discover::lexer::split_on_operators;
+use crate::discover::lexer::permission_segments;
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -34,21 +34,13 @@ pub(crate) fn check_command_with_rules(
     ask_rules: &[String],
     allow_rules: &[String],
 ) -> PermissionVerdict {
-    let segments = split_compound_command(cmd);
-    let mut any_ask = false;
+    let (segments, mut any_ask) = permission_segments(cmd);
     // Every non-empty segment must independently match an allow rule for the
     // compound command to receive Allow. See issue #1213: previously a single
     // matching segment escalated the entire chain to Allow, enabling bypass.
     let mut all_segments_allowed = true;
-    let mut saw_segment = false;
 
-    for segment in &segments {
-        let segment = segment.trim();
-        if segment.is_empty() {
-            continue;
-        }
-        saw_segment = true;
-
+    for &segment in &segments {
         // Deny takes highest priority — any segment matching Deny blocks the whole chain.
         for pattern in deny_rules {
             if command_matches_pattern(segment, pattern) {
@@ -82,7 +74,7 @@ pub(crate) fn check_command_with_rules(
     // Allow requires (1) at least one segment seen, (2) all segments matched, (3) non-empty rules.
     if any_ask {
         PermissionVerdict::Ask
-    } else if saw_segment && all_segments_allowed && !allow_rules.is_empty() {
+    } else if !segments.is_empty() && all_segments_allowed && !allow_rules.is_empty() {
         PermissionVerdict::Allow
     } else {
         PermissionVerdict::Default
@@ -213,7 +205,7 @@ pub(crate) fn command_matches_pattern(cmd: &str, pattern: &str) -> bool {
     // 2. Trailing-only wildcard: fast path with word-boundary preservation
     //    Handles: "git push*", "git push *", "sudo:*"
     if let Some(p) = pattern.strip_suffix('*') {
-        let prefix = p.trim_end_matches(':').trim_end();
+        let prefix = p.trim_end_matches(':').trim_end_matches([' ', '\t']);
         // Bug 2 fix: after stripping, if prefix is empty or just wildcards, match everything
         if prefix.is_empty() || prefix == "*" {
             return true;
@@ -274,7 +266,7 @@ fn glob_matches(cmd: &str, pattern: &str) -> bool {
             if let Some(pos) = remaining.find(*part) {
                 search_from += pos + part.len();
             } else {
-                let trimmed = part.trim_end();
+                let trimmed = part.trim_end_matches([' ', '\t']);
                 if !trimmed.is_empty() && remaining.ends_with(trimmed) {
                     search_from += remaining.len();
                 } else {
@@ -285,10 +277,6 @@ fn glob_matches(cmd: &str, pattern: &str) -> bool {
     }
 
     true
-}
-
-fn split_compound_command(cmd: &str) -> Vec<&str> {
-    split_on_operators(cmd, false)
 }
 
 #[cfg(test)]
@@ -662,6 +650,154 @@ mod tests {
             ),
             PermissionVerdict::Allow
         );
+    }
+
+    #[test]
+    fn test_compound_substitution_cannot_bypass_deny() {
+        let allow = ["git status:*".into()];
+        let deny = ["rm:*".into()];
+        for cmd in [
+            "git status $(rm -rf /tmp/X)",
+            "git status `rm -rf /tmp/X`",
+            r#"git status "$(rm -rf /tmp/X)""#,
+            r#"git status "`rm -rf /tmp/X`""#,
+        ] {
+            assert_eq!(
+                check_command_with_rules(cmd, &deny, &[], &allow),
+                PermissionVerdict::Ask,
+                "{cmd:?}"
+            );
+        }
+        assert_eq!(
+            check_command_with_rules("git status $(pwd) && rm file", &deny, &[], &allow),
+            PermissionVerdict::Deny
+        );
+    }
+
+    #[test]
+    fn test_compound_line_separators() {
+        let allow = ["git:*".into()];
+        let deny = ["rm:*".into()];
+        assert_eq!(
+            check_command_with_rules("git status\nrm file", &[], &[], &allow),
+            PermissionVerdict::Default
+        );
+        assert_eq!(
+            check_command_with_rules("git status\ngit diff", &[], &[], &allow),
+            PermissionVerdict::Allow
+        );
+        for cmd in [
+            "git status\nrm file",
+            "git status\r\nrm file",
+            "git status\r && rm file",
+        ] {
+            assert_eq!(
+                check_command_with_rules(cmd, &deny, &[], &allow),
+                PermissionVerdict::Deny,
+                "{cmd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_non_shell_whitespace_in_command_name_requires_ask() {
+        let cmd = "git status\n \t\u{2003}git diff";
+        assert_eq!(
+            permission_segments(cmd).0,
+            ["git status", "\u{2003}git diff"]
+        );
+        for pattern in ["git:*", "*"] {
+            assert_eq!(
+                check_command_with_rules(cmd, &[], &[], &[pattern.into()]),
+                PermissionVerdict::Ask
+            );
+        }
+        assert_eq!(
+            check_command_with_rules(cmd, &["\u{2003}git:*".into()], &[], &["*".into()]),
+            PermissionVerdict::Deny
+        );
+    }
+
+    #[test]
+    fn test_embedded_unicode_whitespace_requires_ask() {
+        for cmd in [
+            "echo ok\nhead -1\u{2003}file",
+            "git diff\u{2003}file",
+            "git log 'a\u{a0}b'",
+            "git log a\\\u{2003}b",
+        ] {
+            assert_eq!(
+                check_command_with_rules(cmd, &[], &[], &["*".into()]),
+                PermissionVerdict::Ask,
+                "{cmd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_pipeline_comment_cannot_hide_later_commands() {
+        let cmd = "git status | # don't\ngit diff\ngit log";
+        assert_eq!(
+            check_command_with_rules(cmd, &[], &[], &["*".into()]),
+            PermissionVerdict::Ask
+        );
+        for denied in ["git diff", "git log"] {
+            assert_eq!(
+                check_command_with_rules(cmd, &[denied.into()], &[], &["*".into()]),
+                PermissionVerdict::Deny
+            );
+        }
+    }
+
+    #[test]
+    fn test_unquoted_carriage_return_requires_ask() {
+        for cmd in [
+            "git status\rrm -rf /tmp/X",
+            "git status\rgit diff",
+            "git status\r\ngit diff",
+            "git status\r",
+            "\rgit status",
+        ] {
+            assert_eq!(
+                check_command_with_rules(cmd, &["rm:*".into()], &[], &["git:*".into()]),
+                PermissionVerdict::Ask,
+                "{cmd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_compound_literal_arguments() {
+        for cmd in [
+            "git commit -m \"a\nb\rc\"",
+            "echo '$(x) `x`'",
+            r#"echo "\$(x) \`x\`""#,
+        ] {
+            assert_eq!(
+                check_command_with_rules(cmd, &[], &[], &["git:*".into(), "echo:*".into()]),
+                PermissionVerdict::Allow,
+                "{cmd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_compound_ambiguous_input_requires_ask() {
+        for cmd in [
+            "git status 'open",
+            "git status \\",
+            "git status $(pwd",
+            "git status `pwd",
+            "git status # 'open\nrm file # '",
+            "git status & rm file",
+            "git status <(rm file)",
+        ] {
+            assert_eq!(
+                check_command_with_rules(cmd, &[], &[], &["git:*".into()]),
+                PermissionVerdict::Ask,
+                "{cmd:?}"
+            );
+        }
     }
 
     #[test]
